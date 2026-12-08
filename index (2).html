@@ -1,0 +1,418 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<title>Cidade Livre</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<canvas id="game"></canvas>
+<div id="hud">Cidade Livre · <span id="fps">--</span> FPS</div>
+<div id="joy"><div id="stick"></div></div>
+<div id="erro"></div>
+<script type="module">
+// ---- loader.js ----
+// Tenta carregar o Three.js de várias fontes, na ordem, até uma funcionar.
+async function loadFirst(urls, importer = u => import(u)) {
+  const falhas = [];
+  for (const u of urls) {
+    try { return { mod: await importer(u), url: u }; }
+    catch (e) { falhas.push(u + ' -> ' + (e && e.message ? e.message : e)); }
+  }
+  const err = new Error('Nenhuma fonte do Three.js carregou:\n' + falhas.join('\n'));
+  err.falhas = falhas; throw err;
+}
+
+
+const st = document.getElementById('erro');
+const msg = t => { st.style.display = 'block'; st.textContent = t; };
+const V = '0.160.0';
+const FONTES = [
+  `https://cdn.jsdelivr.net/npm/three@${V}/build/three.module.js`,
+  `https://cdnjs.cloudflare.com/ajax/libs/three.js/${V}/three.module.min.js`,
+  `https://unpkg.com/three@${V}/build/three.module.js`,
+  `https://esm.sh/three@${V}`,
+];
+msg('Carregando o 3D...');
+let THREE;
+try {
+  const { mod } = await loadFirst(FONTES);
+  THREE = mod;
+} catch (e) { msg('ERRO 3D: ' + e.message + '\nVerifique internet/bloqueador de anúncios/VPN.'); throw e; }
+// ---- movement.js ----
+// Lógica pura de movimento (sem 3D), fácil de testar.
+// ix: direita(+)/esquerda(-); iy: frente(+)/trás(-); yaw: giro da câmera.
+function moveVector(ix, iy, yaw) {
+  const len = Math.hypot(ix, iy);
+  if (len < 0.05) return { x: 0, z: 0, mag: 0 };
+  const mag = Math.min(1, len);
+  const nx = ix / len, ny = iy / len;
+  const fx = -Math.sin(yaw), fz = -Math.cos(yaw);
+  const rx = Math.cos(yaw), rz = -Math.sin(yaw);
+  return { x: (rx * nx + fx * ny) * mag, z: (rz * nx + fz * ny) * mag, mag };
+}
+
+// ---- personagem.js ----
+// Aparência do personagem: guarda só números (índices das paletas), fácil de salvar e validar.
+const PELES = [0xf1c27d, 0xe0ac69, 0xc68642, 0x8d5524, 0x5c3a1e];
+const CORES = [0x2a6fdb, 0xd63a3a, 0x2fa84f, 0xf2c230, 0x8e44ad, 0x222233, 0xffffff, 0xe67e22];
+const CABELOS = [0x222222, 0x5a3825, 0xd4a017, 0xc0392b, 0xeeeeee, 0x2a6fdb];
+const ESTILOS = ['Curto', 'Longo', 'Careca'];
+const PADRAO = { pele: 0, camisa: 0, calca: 5, cabelo: 0, estilo: 0 };
+const TAM = { pele: PELES.length, camisa: CORES.length, calca: CORES.length, cabelo: CABELOS.length, estilo: ESTILOS.length };
+
+function normalizar(ap) {
+  const r = {};
+  for (const k of Object.keys(PADRAO)) {
+    const v = ap && ap[k];
+    r[k] = Number.isInteger(v) && v >= 0 && v < TAM[k] ? v : PADRAO[k];
+  }
+  return r;
+}
+const CHAVE = 'cidadelivre.aparencia.v1';
+function carregar() {
+  try { return normalizar(JSON.parse(localStorage.getItem(CHAVE))); } catch (e) { return { ...PADRAO }; }
+}
+function salvar(ap) {
+  try { localStorage.setItem(CHAVE, JSON.stringify(normalizar(ap))); } catch (e) { /* sem armazenamento: ignora */ }
+}
+
+// ---- colisao.js ----
+// Colisão simples: o jogador é um círculo (no plano X/Z) e os prédios são caixas.
+const LIMITE = 205; // borda da cidade
+
+function limitar(p, lim = LIMITE) {
+  p.x = Math.max(-lim, Math.min(lim, p.x));
+  p.z = Math.max(-lim, Math.min(lim, p.z));
+}
+
+function resolverColisao(p, raio, caixas) {
+  for (let it = 0; it < 2; it++) for (const b of caixas) {
+    const cx = Math.max(b.minX, Math.min(p.x, b.maxX));
+    const cz = Math.max(b.minZ, Math.min(p.z, b.maxZ));
+    const dx = p.x - cx, dz = p.z - cz;
+    const d2 = dx * dx + dz * dz;
+    if (d2 >= raio * raio) continue;
+    if (d2 > 1e-12) { const d = Math.sqrt(d2), k = (raio - d) / d; p.x += dx * k; p.z += dz * k; }
+    else { // centro dentro da caixa: sai pelo lado mais próximo
+      const e = p.x - b.minX, di = b.maxX - p.x, f = p.z - b.minZ, t = b.maxZ - p.z;
+      const m = Math.min(e, di, f, t);
+      if (m === e) p.x = b.minX - raio; else if (m === di) p.x = b.maxX + raio;
+      else if (m === f) p.z = b.minZ - raio; else p.z = b.maxZ + raio;
+    }
+  }
+}
+
+// ---- predio.js ----
+// Ajusta as coordenadas de textura (UV) de um cubo para a janela repetir em tamanho real.
+// A textura cobre TEX metros. Ordem das faces do BoxGeometry: +x, -x, +y(teto), -y, +z, -z (4 vértices cada).
+const TEX = 12;
+function escalarUV(uv, w, h, d) {
+  const tamanhos = [[d, h], [d, h], null, null, [w, h], [w, h]];
+  for (let f = 0; f < 6; f++) for (let v = 0; v < 4; v++) {
+    const i = (f * 4 + v) * 2;
+    if (!tamanhos[f]) { uv[i] = 0.01; uv[i + 1] = 0.01; continue; } // teto/chão: cor lisa
+    uv[i] *= tamanhos[f][0] / TEX;
+    uv[i + 1] *= tamanhos[f][1] / TEX;
+  }
+}
+
+// ---- input.js ----
+// Controles: joystick virtual (esquerda), arrastar a tela (direita) gira a câmera. WASD/setas no computador.
+class Input {
+  constructor() {
+    this.x = 0; this.y = 0; this.yawDelta = 0;
+    this.keys = {};
+    this.joy = document.getElementById('joy');
+    this.stick = document.getElementById('stick');
+    this.joyId = null; this.lookId = null; this.lookX = 0;
+    window.addEventListener('keydown', e => this.keys[e.code] = true);
+    window.addEventListener('keyup', e => this.keys[e.code] = false);
+    this.joy.addEventListener('touchstart', e => this.onJoy(e), { passive: false });
+    this.joy.addEventListener('touchmove', e => this.onJoy(e), { passive: false });
+    this.joy.addEventListener('touchend', e => this.endJoy(e));
+    this.joy.addEventListener('touchcancel', e => this.endJoy(e));
+    window.addEventListener('touchstart', e => this.lookStart(e), { passive: false });
+    window.addEventListener('touchmove', e => this.lookMove(e), { passive: false });
+    window.addEventListener('touchend', e => this.lookEnd(e));
+    window.addEventListener('touchcancel', e => this.lookEnd(e));
+  }
+  onJoy(e) {
+    e.preventDefault();
+    const r = this.joy.getBoundingClientRect();
+    const cx = r.left + r.width / 2, cy = r.top + r.height / 2, max = r.width / 2;
+    for (const t of e.changedTouches) {
+      if (this.joyId === null && e.type === 'touchstart') this.joyId = t.identifier;
+      if (t.identifier !== this.joyId) continue;
+      let dx = (t.clientX - cx) / max, dy = (t.clientY - cy) / max;
+      const l = Math.hypot(dx, dy); if (l > 1) { dx /= l; dy /= l; }
+      this.x = dx; this.y = -dy;
+      this.stick.style.transform = `translate(${dx * max * 0.6}px, ${dy * max * 0.6}px)`;
+    }
+  }
+  endJoy(e) {
+    for (const t of e.changedTouches) if (t.identifier === this.joyId) {
+      this.joyId = null; this.x = 0; this.y = 0; this.stick.style.transform = '';
+    }
+  }
+  lookStart(e) {
+    for (const t of e.changedTouches) {
+      if (t.target && t.target.closest && t.target.closest('.ui')) continue;
+      if (this.lookId === null && t.clientX > window.innerWidth / 2) { this.lookId = t.identifier; this.lookX = t.clientX; }
+    }
+  }
+  lookMove(e) {
+    for (const t of e.changedTouches) if (t.identifier === this.lookId) {
+      this.yawDelta -= (t.clientX - this.lookX) * 0.006; this.lookX = t.clientX;
+    }
+  }
+  lookEnd(e) { for (const t of e.changedTouches) if (t.identifier === this.lookId) this.lookId = null; }
+  // Valores do quadro atual (teclado soma ao joystick).
+  read() {
+    const k = this.keys;
+    const kx = (k.KeyD || k.ArrowRight ? 1 : 0) - (k.KeyA || k.ArrowLeft ? 1 : 0);
+    const ky = (k.KeyW || k.ArrowUp ? 1 : 0) - (k.KeyS || k.ArrowDown ? 1 : 0);
+    const yaw = this.yawDelta + ((k.KeyQ ? 1 : 0) - (k.KeyE ? 1 : 0)) * 0.04;
+    this.yawDelta = 0;
+    return { x: this.x || kx, y: this.y || ky, yawDelta: yaw };
+  }
+}
+
+// ---- ui.js ----
+
+const hex = n => '#' + n.toString(16).padStart(6, '0');
+
+// Botão "Visual" + painel de personalização. aoMudar recebe a aparência nova a cada toque.
+function criarPainel(inicial, aoMudar) {
+  const estado = { ...inicial };
+  const estilo = document.createElement('style');
+  estilo.textContent = `
+  .ui{font-family:sans-serif}
+  #btnAparencia{position:fixed;right:8px;top:calc(env(safe-area-inset-top,0px) + 8px);padding:8px 12px;border:0;border-radius:18px;background:rgba(0,0,0,.55);color:#fff;font-size:14px;z-index:5}
+  #painel{position:fixed;right:8px;top:calc(env(safe-area-inset-top,0px) + 48px);width:220px;max-height:calc(100% - 110px);overflow-y:auto;touch-action:pan-y;background:rgba(0,0,0,.7);color:#fff;border-radius:12px;padding:10px;z-index:5}
+  #painel h4{margin:8px 0 4px;font-size:13px;font-weight:600}
+  #painel .linha{display:flex;flex-wrap:wrap;gap:6px}
+  #painel .sw{width:30px;height:30px;border-radius:50%;border:2px solid transparent;padding:0}
+  #painel .op{padding:6px 10px;border-radius:14px;border:2px solid transparent;background:#444;color:#fff;font-size:13px}
+  #painel .on{border-color:#fff;box-shadow:0 0 0 2px #2a6fdb}
+  #painel .fechar{margin-top:10px;width:100%;padding:8px;border:0;border-radius:10px;background:#2a6fdb;color:#fff;font-size:14px}`;
+  document.head.appendChild(estilo);
+
+  const btn = document.createElement('button');
+  btn.id = 'btnAparencia'; btn.className = 'ui'; btn.textContent = '👕 Visual';
+  const painel = document.createElement('div');
+  painel.id = 'painel'; painel.className = 'ui'; painel.style.display = 'none';
+
+  const botoes = {};
+  const marcar = () => { for (const k in botoes) botoes[k].forEach((b, i) => b.classList.toggle('on', estado[k] === i)); };
+  const linha = (k, titulo, itens, cor) => {
+    const h = document.createElement('h4'); h.textContent = titulo; painel.appendChild(h);
+    const l = document.createElement('div'); l.className = 'linha';
+    botoes[k] = itens.map((item, i) => {
+      const b = document.createElement('button');
+      if (cor) { b.className = 'sw'; b.style.background = hex(item); } else { b.className = 'op'; b.textContent = item; }
+      b.addEventListener('click', () => { estado[k] = i; marcar(); aoMudar({ ...estado }); });
+      l.appendChild(b); return b;
+    });
+    painel.appendChild(l);
+  };
+  linha('pele', 'Pele', PELES, true);
+  linha('estilo', 'Cabelo (estilo)', ESTILOS, false);
+  linha('cabelo', 'Cabelo (cor)', CABELOS, true);
+  linha('camisa', 'Camisa', CORES, true);
+  linha('calca', 'Calça', CORES, true);
+  const ok = document.createElement('button');
+  ok.className = 'fechar'; ok.textContent = 'Pronto';
+  painel.appendChild(ok);
+
+  const alterna = () => { painel.style.display = painel.style.display === 'none' ? 'block' : 'none'; };
+  btn.addEventListener('click', alterna);
+  ok.addEventListener('click', alterna);
+  document.body.appendChild(btn);
+  document.body.appendChild(painel);
+  marcar();
+}
+
+// ---- world.js ----
+
+
+// Cidade low-poly: grade de ruas com faixas, calçadas, prédios com janelas. Retorna as caixas de colisão.
+function rng(seed) { return () => (seed = (seed * 16807) % 2147483647) / 2147483647; }
+
+function texturaJanelas() {
+  const c = document.createElement('canvas'); c.width = c.height = 128;
+  const g = c.getContext('2d'); g.fillStyle = '#ffffff'; g.fillRect(0, 0, 128, 128);
+  const r = rng(7);
+  for (let y = 0; y < 4; y++) for (let x = 0; x < 4; x++) {
+    g.fillStyle = r() < 0.3 ? '#ffd98a' : '#3b5168';
+    g.fillRect(x * 32 + 7, y * 32 + 7, 18, 20);
+  }
+  const t = new THREE.CanvasTexture(c);
+  t.wrapS = t.wrapT = THREE.RepeatWrapping; t.colorSpace = THREE.SRGBColorSpace;
+  return t;
+}
+
+function buildWorld(scene) {
+  const BLOCK = 60, ROAD = 14, N = 3, LOTE = 21;
+  scene.background = new THREE.Color(0x87ceeb);
+  scene.fog = new THREE.Fog(0x87ceeb, 60, 220);
+  scene.add(new THREE.HemisphereLight(0xffffff, 0x556655, 0.9));
+  const sun = new THREE.DirectionalLight(0xffffff, 0.8); sun.position.set(40, 80, 20); scene.add(sun);
+
+  const ground = new THREE.Mesh(new THREE.PlaneGeometry(1200, 1200), new THREE.MeshLambertMaterial({ color: 0x5c8f4a }));
+  ground.rotation.x = -Math.PI / 2; scene.add(ground);
+
+  // Ruas
+  const road = new THREE.MeshLambertMaterial({ color: 0x333338 });
+  const COMP = BLOCK * (2 * N + 1);
+  for (let i = -N; i <= N; i++) {
+    const a = new THREE.Mesh(new THREE.PlaneGeometry(ROAD, COMP), road);
+    a.rotation.x = -Math.PI / 2; a.position.set(i * BLOCK, 0.02, 0); scene.add(a);
+    const b = new THREE.Mesh(new THREE.PlaneGeometry(COMP, ROAD), road);
+    b.rotation.x = -Math.PI / 2; b.position.set(0, 0.02, i * BLOCK); scene.add(b);
+  }
+  const dummy = new THREE.Object3D(); dummy.rotation.x = -Math.PI / 2;
+
+  // Calçadas (uma laje por quarteirão, tudo em 1 desenho)
+  const lajes = new THREE.InstancedMesh(new THREE.PlaneGeometry(1, 1), new THREE.MeshLambertMaterial({ color: 0xa8a8a0 }), (2 * N) * (2 * N));
+  let n = 0;
+  for (let gx = -N; gx < N; gx++) for (let gz = -N; gz < N; gz++) {
+    dummy.position.set(gx * BLOCK + BLOCK / 2, 0.04, gz * BLOCK + BLOCK / 2);
+    dummy.scale.set(BLOCK - ROAD, BLOCK - ROAD, 1); dummy.updateMatrix(); lajes.setMatrixAt(n++, dummy.matrix);
+  }
+  scene.add(lajes);
+
+  // Faixas tracejadas no centro das ruas (1 desenho só)
+  const pos = [];
+  for (let i = -N; i <= N; i++) for (let t = -200; t <= 200; t += 7) {
+    let livre = true;
+    for (let j = -N; j <= N; j++) if (Math.abs(t - j * BLOCK) < ROAD / 2 + 2) livre = false;
+    if (livre) { pos.push([i * BLOCK, t, 0.35, 3]); pos.push([t, i * BLOCK, 3, 0.35]); }
+  }
+  const faixas = new THREE.InstancedMesh(new THREE.PlaneGeometry(1, 1), new THREE.MeshBasicMaterial({ color: 0xf2f2f2 }), pos.length);
+  pos.forEach((p, k) => { dummy.position.set(p[0], 0.06, p[1]); dummy.scale.set(p[2], p[3], 1); dummy.updateMatrix(); faixas.setMatrixAt(k, dummy.matrix); });
+  scene.add(faixas);
+
+  // Prédios: 4 lotes por quarteirão, sem sobreposição, mais altos perto do centro
+  const rand = rng(42), caixas = [];
+  const tex = texturaJanelas();
+  const cores = [0xd9c9a3, 0xe3b8a8, 0xb5c7d6, 0xdcdcdc, 0xeed9a0];
+  const mats = cores.map(c => new THREE.MeshLambertMaterial({ color: c, map: tex }));
+  for (let gx = -N; gx < N; gx++) for (let gz = -N; gz < N; gz++) {
+    const cx = gx * BLOCK + BLOCK / 2, cz = gz * BLOCK + BLOCK / 2;
+    for (let k = 0; k < 4; k++) {
+      const w = 10 + rand() * 9, d = 10 + rand() * 9;
+      const centro = Math.max(0, 1 - Math.hypot(cx, cz) / 150);
+      const h = (7 + rand() * 20) * (1 + centro * 0.9);
+      const bx = cx + (k % 2 ? LOTE / 2 : -LOTE / 2), bz = cz + (k < 2 ? LOTE / 2 : -LOTE / 2);
+      const geo = new THREE.BoxGeometry(w, h, d);
+      escalarUV(geo.attributes.uv.array, w, h, d);
+      const m = new THREE.Mesh(geo, mats[Math.floor(rand() * mats.length)]);
+      m.position.set(bx, h / 2, bz); scene.add(m);
+      caixas.push({ minX: bx - w / 2, maxX: bx + w / 2, minZ: bz - d / 2, maxZ: bz + d / 2 });
+    }
+  }
+  return { caixas };
+}
+
+// ---- player.js ----
+
+
+
+
+const SPEED = 6; // metros por segundo
+const RAIO = 0.4; // tamanho do corpo para colisão
+class Player {
+  constructor(scene, caixas = []) {
+    this.caixas = caixas;
+    this.group = new THREE.Group();
+    const mat = () => new THREE.MeshLambertMaterial({ color: 0xffffff, flatShading: true });
+    this.mats = { pele: mat(), camisa: mat(), calca: mat(), cabelo: mat() };
+    const part = (w, h, d, m, x, y, z) => { const o = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), this.mats[m]); o.position.set(x, y, z); this.group.add(o); return o; };
+    part(0.7, 0.8, 0.4, 'camisa', 0, 1.3, 0);          // tronco
+    part(0.5, 0.5, 0.5, 'pele', 0, 1.95, 0);           // cabeça
+    this.legL = part(0.3, 0.9, 0.3, 'calca', -0.18, 0.45, 0);
+    this.legR = part(0.3, 0.9, 0.3, 'calca', 0.18, 0.45, 0);
+    this.armL = part(0.2, 0.75, 0.25, 'camisa', -0.47, 1.3, 0);
+    this.armR = part(0.2, 0.75, 0.25, 'camisa', 0.47, 1.3, 0);
+    this.cabeloTopo = part(0.56, 0.16, 0.56, 'cabelo', 0, 2.27, 0);
+    this.cabeloLongo = part(0.56, 0.55, 0.14, 'cabelo', 0, 2.0, -0.26);
+    scene.add(this.group);
+    this.walk = 0;
+  }
+  setAparencia(ap) {
+    this.mats.pele.color.setHex(PELES[ap.pele]);
+    this.mats.camisa.color.setHex(CORES[ap.camisa]);
+    this.mats.calca.color.setHex(CORES[ap.calca]);
+    this.mats.cabelo.color.setHex(CABELOS[ap.cabelo]);
+    this.cabeloTopo.visible = ap.estilo !== 2;
+    this.cabeloLongo.visible = ap.estilo === 1;
+  }
+  update(dt, input, yaw) {
+    const v = moveVector(input.x, input.y, yaw);
+    this.group.position.x += v.x * SPEED * dt;
+    this.group.position.z += v.z * SPEED * dt;
+    resolverColisao(this.group.position, RAIO, this.caixas);
+    limitar(this.group.position);
+    if (v.mag > 0) {
+      const target = Math.atan2(v.x, v.z);
+      let diff = target - this.group.rotation.y;
+      diff = Math.atan2(Math.sin(diff), Math.cos(diff));
+      this.group.rotation.y += diff * Math.min(1, dt * 12);
+      this.walk += dt * 10 * v.mag;
+      const s = Math.sin(this.walk) * 0.7;
+      this.legL.rotation.x = s; this.legR.rotation.x = -s;
+      this.armL.rotation.x = -s; this.armR.rotation.x = s;
+    } else { this.legL.rotation.x = this.legR.rotation.x = this.armL.rotation.x = this.armR.rotation.x = 0; }
+  }
+}
+
+// ---- main.js ----
+
+// Mostra erros na tela (ajuda a depurar pelo celular).
+const erro = document.getElementById('erro');
+const mostrar = m => { erro.style.display = 'block'; erro.textContent += m + '\n'; };
+window.addEventListener('error', e => mostrar(e.message));
+window.addEventListener('unhandledrejection', e => mostrar(String(e.reason)));
+
+const canvas = document.getElementById('game');
+const renderer = new THREE.WebGLRenderer({ canvas, antialias: false, powerPreference: 'high-performance' });
+renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(65, 1, 0.3, 400);
+const mundo = buildWorld(scene);
+const player = new Player(scene, mundo.caixas);
+const input = new Input();
+let aparencia = carregar();
+player.setAparencia(aparencia);
+criarPainel(aparencia, nova => { aparencia = nova; player.setAparencia(nova); salvar(nova); });
+
+function resize() {
+  renderer.setSize(window.innerWidth, window.innerHeight, false);
+  camera.aspect = window.innerWidth / window.innerHeight; camera.updateProjectionMatrix();
+}
+window.addEventListener('resize', resize); resize();
+
+let yaw = 0, last = performance.now(), frames = 0, acc = 0;
+const fpsEl = document.getElementById('fps');
+const camPos = new THREE.Vector3(), target = new THREE.Vector3();
+function loop(now) {
+  const dt = Math.min(0.05, (now - last) / 1000); last = now;
+  const i = input.read();
+  yaw += i.yawDelta;
+  player.update(dt, i, yaw);
+  const p = player.group.position, DIST = 7, H = 3.5;
+  camPos.set(p.x + Math.sin(yaw) * DIST, p.y + H, p.z + Math.cos(yaw) * DIST);
+  camera.position.lerp(camPos, Math.min(1, dt * 8));
+  target.set(p.x, p.y + 1.5, p.z); camera.lookAt(target);
+  renderer.render(scene, camera);
+  frames++; acc += dt; if (acc >= 1) { fpsEl.textContent = frames; frames = 0; acc = 0; }
+  requestAnimationFrame(loop);
+}
+requestAnimationFrame(loop);
+
+st.style.display = 'none'; st.textContent = '';
+</script>
+</body>
+</html>
