@@ -11,6 +11,218 @@
 <div id="hud">Cidade Livre · <span id="fps">--</span> FPS</div>
 <div id="joy"><div id="stick"></div></div>
 <div id="erro"></div>
-<script type="module" src="boot.js"></script>
+<script type="module">
+// ---- loader.js ----
+// Tenta carregar o Three.js de várias fontes, na ordem, até uma funcionar.
+async function loadFirst(urls, importer = u => import(u)) {
+  const falhas = [];
+  for (const u of urls) {
+    try { return { mod: await importer(u), url: u }; }
+    catch (e) { falhas.push(u + ' -> ' + (e && e.message ? e.message : e)); }
+  }
+  const err = new Error('Nenhuma fonte do Three.js carregou:\n' + falhas.join('\n'));
+  err.falhas = falhas; throw err;
+}
+
+
+const st = document.getElementById('erro');
+const msg = t => { st.style.display = 'block'; st.textContent = t; };
+const V = '0.160.0';
+const FONTES = [
+  `https://cdn.jsdelivr.net/npm/three@${V}/build/three.module.js`,
+  `https://cdnjs.cloudflare.com/ajax/libs/three.js/${V}/three.module.min.js`,
+  `https://unpkg.com/three@${V}/build/three.module.js`,
+  `https://esm.sh/three@${V}`,
+];
+msg('Carregando o 3D...');
+let THREE;
+try {
+  const { mod } = await loadFirst(FONTES);
+  THREE = mod;
+} catch (e) { msg('ERRO 3D: ' + e.message + '\nVerifique internet/bloqueador de anúncios/VPN.'); throw e; }
+// ---- movement.js ----
+// Lógica pura de movimento (sem 3D), fácil de testar.
+// ix: direita(+)/esquerda(-); iy: frente(+)/trás(-); yaw: giro da câmera.
+function moveVector(ix, iy, yaw) {
+  const len = Math.hypot(ix, iy);
+  if (len < 0.05) return { x: 0, z: 0, mag: 0 };
+  const mag = Math.min(1, len);
+  const nx = ix / len, ny = iy / len;
+  const fx = -Math.sin(yaw), fz = -Math.cos(yaw);
+  const rx = Math.cos(yaw), rz = -Math.sin(yaw);
+  return { x: (rx * nx + fx * ny) * mag, z: (rz * nx + fz * ny) * mag, mag };
+}
+
+// ---- input.js ----
+// Controles: joystick virtual (esquerda), arrastar a tela (direita) gira a câmera. WASD/setas no computador.
+class Input {
+  constructor() {
+    this.x = 0; this.y = 0; this.yawDelta = 0;
+    this.keys = {};
+    this.joy = document.getElementById('joy');
+    this.stick = document.getElementById('stick');
+    this.joyId = null; this.lookId = null; this.lookX = 0;
+    window.addEventListener('keydown', e => this.keys[e.code] = true);
+    window.addEventListener('keyup', e => this.keys[e.code] = false);
+    this.joy.addEventListener('touchstart', e => this.onJoy(e), { passive: false });
+    this.joy.addEventListener('touchmove', e => this.onJoy(e), { passive: false });
+    this.joy.addEventListener('touchend', e => this.endJoy(e));
+    this.joy.addEventListener('touchcancel', e => this.endJoy(e));
+    window.addEventListener('touchstart', e => this.lookStart(e), { passive: false });
+    window.addEventListener('touchmove', e => this.lookMove(e), { passive: false });
+    window.addEventListener('touchend', e => this.lookEnd(e));
+    window.addEventListener('touchcancel', e => this.lookEnd(e));
+  }
+  onJoy(e) {
+    e.preventDefault();
+    const r = this.joy.getBoundingClientRect();
+    const cx = r.left + r.width / 2, cy = r.top + r.height / 2, max = r.width / 2;
+    for (const t of e.changedTouches) {
+      if (this.joyId === null && e.type === 'touchstart') this.joyId = t.identifier;
+      if (t.identifier !== this.joyId) continue;
+      let dx = (t.clientX - cx) / max, dy = (t.clientY - cy) / max;
+      const l = Math.hypot(dx, dy); if (l > 1) { dx /= l; dy /= l; }
+      this.x = dx; this.y = -dy;
+      this.stick.style.transform = `translate(${dx * max * 0.6}px, ${dy * max * 0.6}px)`;
+    }
+  }
+  endJoy(e) {
+    for (const t of e.changedTouches) if (t.identifier === this.joyId) {
+      this.joyId = null; this.x = 0; this.y = 0; this.stick.style.transform = '';
+    }
+  }
+  lookStart(e) {
+    for (const t of e.changedTouches) {
+      if (this.lookId === null && t.clientX > window.innerWidth / 2) { this.lookId = t.identifier; this.lookX = t.clientX; }
+    }
+  }
+  lookMove(e) {
+    for (const t of e.changedTouches) if (t.identifier === this.lookId) {
+      this.yawDelta -= (t.clientX - this.lookX) * 0.006; this.lookX = t.clientX;
+    }
+  }
+  lookEnd(e) { for (const t of e.changedTouches) if (t.identifier === this.lookId) this.lookId = null; }
+  // Valores do quadro atual (teclado soma ao joystick).
+  read() {
+    const k = this.keys;
+    const kx = (k.KeyD || k.ArrowRight ? 1 : 0) - (k.KeyA || k.ArrowLeft ? 1 : 0);
+    const ky = (k.KeyW || k.ArrowUp ? 1 : 0) - (k.KeyS || k.ArrowDown ? 1 : 0);
+    const yaw = this.yawDelta + ((k.KeyQ ? 1 : 0) - (k.KeyE ? 1 : 0)) * 0.04;
+    this.yawDelta = 0;
+    return { x: this.x || kx, y: this.y || ky, yawDelta: yaw };
+  }
+}
+
+// ---- world.js ----
+
+// Cidade provisória low-poly: chão, ruas e prédios gerados de forma repetível.
+function rng(seed) { return () => (seed = (seed * 16807) % 2147483647) / 2147483647; }
+
+function buildWorld(scene) {
+  scene.background = new THREE.Color(0x87ceeb);
+  scene.fog = new THREE.Fog(0x87ceeb, 60, 220);
+  scene.add(new THREE.HemisphereLight(0xffffff, 0x556655, 0.9));
+  const sun = new THREE.DirectionalLight(0xffffff, 0.8); sun.position.set(40, 80, 20); scene.add(sun);
+
+  const ground = new THREE.Mesh(new THREE.PlaneGeometry(600, 600), new THREE.MeshLambertMaterial({ color: 0x5c8f4a }));
+  ground.rotation.x = -Math.PI / 2; scene.add(ground);
+
+  const road = new THREE.MeshLambertMaterial({ color: 0x333338 });
+  const BLOCK = 60, ROAD = 14, N = 3;
+  for (let i = -N; i <= N; i++) {
+    const a = new THREE.Mesh(new THREE.PlaneGeometry(ROAD, BLOCK * (2 * N + 1)), road);
+    a.rotation.x = -Math.PI / 2; a.position.set(i * BLOCK, 0.02, 0); scene.add(a);
+    const b = new THREE.Mesh(new THREE.PlaneGeometry(BLOCK * (2 * N + 1), ROAD), road);
+    b.rotation.x = -Math.PI / 2; b.position.set(0, 0.02, i * BLOCK); scene.add(b);
+  }
+  const rand = rng(42);
+  const colors = [0xd9c9a3, 0xb86b5b, 0x8fa6b8, 0xc8c8c8, 0xe0b869];
+  const box = new THREE.BoxGeometry(1, 1, 1);
+  for (let gx = -N; gx < N; gx++) for (let gz = -N; gz < N; gz++) {
+    const cx = gx * BLOCK + BLOCK / 2, cz = gz * BLOCK + BLOCK / 2;
+    for (let k = 0; k < 4; k++) {
+      const w = 10 + rand() * 8, d = 10 + rand() * 8, h = 6 + rand() * 24;
+      const m = new THREE.Mesh(box, new THREE.MeshLambertMaterial({ color: colors[Math.floor(rand() * colors.length)], flatShading: true }));
+      m.scale.set(w, h, d);
+      m.position.set(cx + (k % 2 ? 12 : -12), h / 2, cz + (k < 2 ? 12 : -12));
+      scene.add(m);
+    }
+  }
+}
+
+// ---- player.js ----
+
+const SPEED = 6; // metros por segundo
+class Player {
+  constructor(scene) {
+    this.group = new THREE.Group();
+    const mat = c => new THREE.MeshLambertMaterial({ color: c, flatShading: true });
+    const part = (w, h, d, c, x, y, z) => { const m = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), mat(c)); m.position.set(x, y, z); this.group.add(m); return m; };
+    part(0.7, 0.8, 0.4, 0x2a6fdb, 0, 1.3, 0);       // tronco
+    part(0.5, 0.5, 0.5, 0xf1c27d, 0, 1.95, 0);      // cabeça
+    this.legL = part(0.3, 0.9, 0.3, 0x333344, -0.18, 0.45, 0);
+    this.legR = part(0.3, 0.9, 0.3, 0x333344, 0.18, 0.45, 0);
+    scene.add(this.group);
+    this.walk = 0;
+  }
+  update(dt, input, yaw) {
+    const v = moveVector(input.x, input.y, yaw);
+    this.group.position.x += v.x * SPEED * dt;
+    this.group.position.z += v.z * SPEED * dt;
+    if (v.mag > 0) {
+      const target = Math.atan2(v.x, v.z);
+      let diff = target - this.group.rotation.y;
+      diff = Math.atan2(Math.sin(diff), Math.cos(diff));
+      this.group.rotation.y += diff * Math.min(1, dt * 12);
+      this.walk += dt * 10 * v.mag;
+      this.legL.rotation.x = Math.sin(this.walk) * 0.7;
+      this.legR.rotation.x = -Math.sin(this.walk) * 0.7;
+    } else { this.legL.rotation.x = this.legR.rotation.x = 0; }
+  }
+}
+
+// ---- main.js ----
+
+// Mostra erros na tela (ajuda a depurar pelo celular).
+const erro = document.getElementById('erro');
+const mostrar = m => { erro.style.display = 'block'; erro.textContent += m + '\n'; };
+window.addEventListener('error', e => mostrar(e.message));
+window.addEventListener('unhandledrejection', e => mostrar(String(e.reason)));
+
+const canvas = document.getElementById('game');
+const renderer = new THREE.WebGLRenderer({ canvas, antialias: false, powerPreference: 'high-performance' });
+renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(65, 1, 0.1, 400);
+buildWorld(scene);
+const player = new Player(scene);
+const input = new Input();
+
+function resize() {
+  renderer.setSize(window.innerWidth, window.innerHeight, false);
+  camera.aspect = window.innerWidth / window.innerHeight; camera.updateProjectionMatrix();
+}
+window.addEventListener('resize', resize); resize();
+
+let yaw = 0, last = performance.now(), frames = 0, acc = 0;
+const fpsEl = document.getElementById('fps');
+const camPos = new THREE.Vector3(), target = new THREE.Vector3();
+function loop(now) {
+  const dt = Math.min(0.05, (now - last) / 1000); last = now;
+  const i = input.read();
+  yaw += i.yawDelta;
+  player.update(dt, i, yaw);
+  const p = player.group.position, DIST = 7, H = 3.5;
+  camPos.set(p.x + Math.sin(yaw) * DIST, p.y + H, p.z + Math.cos(yaw) * DIST);
+  camera.position.lerp(camPos, Math.min(1, dt * 8));
+  target.set(p.x, p.y + 1.5, p.z); camera.lookAt(target);
+  renderer.render(scene, camera);
+  frames++; acc += dt; if (acc >= 1) { fpsEl.textContent = frames; frames = 0; acc = 0; }
+  requestAnimationFrame(loop);
+}
+requestAnimationFrame(loop);
+
+st.style.display = 'none'; st.textContent = '';
+</script>
 </body>
 </html>
