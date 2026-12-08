@@ -7,7 +7,7 @@
 ## Fases
 | # | Fase | Status |
 |---|------|--------|
-| 1 | Base: projeto, link de teste, joystick, personagem, cidade provisória | Código criado, aguardando teste no celular |
+| 1 | Base: projeto, link de teste, joystick, personagem, cidade provisória | Publicada; corrigindo carregamento do Three.js (tela vazia no 1º teste) |
 | 2 | Personagem: personalização (roupas e cores) | Pendente |
 | 3 | Cidade: ruas, prédios, iluminação otimizados | Pendente |
 | 4 | Carros: entrar, dirigir, sair | Pendente |
